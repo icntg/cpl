@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Peers that the cross-language tests build (naion/test/csm_test.py, identity/test/cross_test.py)
+naion/test/bin/
+identity/test/bin/
