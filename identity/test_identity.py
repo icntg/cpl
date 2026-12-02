@@ -218,9 +218,12 @@ class TestObjectId(unittest.TestCase):
         # The same machine and the same process: the machine and the pid fields agree.
         self.assertEqual(id0[4:7], id1[4:7])
         self.assertEqual(id0[7:9], id1[7:9])
-        pid = os.getpid()
-        if pid > 1:
-            self.assertEqual(id0[7:9], struct.pack(">H", pid & 0xFFFF))
+        # In docker the field holds the first 2 bytes of the id of the container, else the pid.
+        docker_id = identity._object_id_state().docker_id
+        if docker_id:
+            self.assertEqual(id0[7:9], bytes.fromhex(docker_id[:4]))
+        else:
+            self.assertEqual(id0[7:9], struct.pack(">H", os.getpid() & 0xFFFF))
         # The counter increases by 1.
         self.assertEqual(big_endian(id1[9:12]), (big_endian(id0[9:12]) + 1) & 0xFFFFFF)
 
@@ -281,12 +284,84 @@ class TestMachineFingerprint(unittest.TestCase):
         self.assertEqual(identity.new_object_id()[4:7], expect)
 
 
+CONTAINER_ID = "dffef50fb02c9a55e8d5fcc1294ab230fc8f22c7ea56d7dc8e333307049b03b5"
+OTHER_ID = "769089573cc9193d8a5865a184908129a72652b630441ad0f774f56540ad8960"
+
+# The mount table of a container. docker keeps its data in /var/lib/docker here; the last line is
+# the same on a host that keeps them on a disk of their own.
+MOUNT_INFO = "\n".join([
+    "32 30 0:28 / / rw,relatime shared:1 - overlay overlay rw,relatime,lowerdir=/var/lib/docker/overlay2/l/merged,upperdir=/var/lib/docker/overlay2/4c1d0f/diff",
+    "213 32 8:1 /var/lib/docker/containers/" + CONTAINER_ID + "/hostname /etc/hostname rw,relatime - ext4 /dev/sda1 rw",
+    "214 32 8:1 /var/lib/docker/containers/" + CONTAINER_ID + "/hosts /etc/hosts rw,relatime - ext4 /dev/sda1 rw",
+    "215 32 8:1 /docker/containers/" + CONTAINER_ID + "/resolv.conf /etc/resolv.conf rw,relatime - ext4 /dev/sdb1 rw",
+    "216 32 0:29 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw",
+]) + "\n"
+
+
+class TestDockerId(unittest.TestCase):
+    def test_in_the_mount_table(self):
+        self.assertEqual(identity._DOCKER_ID_IN_MOUNTS.search(MOUNT_INFO).group(1), CONTAINER_ID)
+        # Only "/hosts" is there: the other files are not mounted.
+        text = "1 0 8:1 /var/lib/docker/containers/" + OTHER_ID + "/hosts /etc/hosts rw - ext4 /dev/sda1 rw\n"
+        self.assertEqual(identity._DOCKER_ID_IN_MOUNTS.search(text).group(1), OTHER_ID)
+        # A short id does not count, and a run of more than 64 digits gives its last 64.
+        self.assertIsNone(identity._DOCKER_ID_IN_MOUNTS.search("aa/hosts"))
+        long_run = "0123456789abcdef" * 5  # 80 digits; the last 64 are the id
+        self.assertEqual(identity._DOCKER_ID_IN_MOUNTS.search(long_run + "/hostname").group(1), long_run[16:])
+        self.assertIsNone(identity._DOCKER_ID_IN_MOUNTS.search(""))
+
+    def test_in_the_cgroup(self):
+        # cgroup v1: every controller has a line.
+        v1 = "12:pids:/docker/" + CONTAINER_ID + "\n11:memory:/docker/" + CONTAINER_ID + "\n10:cpu,cpuacct:/cpu,cpuacct/\n"
+        self.assertEqual(identity._DOCKER_ID_IN_CGROUP.search(v1).group(1), CONTAINER_ID)
+        # cgroup v2 with the driver of systemd.
+        v2 = "0::/system.slice/docker-" + OTHER_ID + ".scope\n"
+        self.assertEqual(identity._DOCKER_ID_IN_CGROUP.search(v2).group(1), OTHER_ID)
+        # cgroup v2 in a container with its own cgroup namespace, which is the default: no id.
+        self.assertIsNone(identity._DOCKER_ID_IN_CGROUP.search("0::/\n"))
+        # Another runtime is not docker.
+        self.assertIsNone(identity._DOCKER_ID_IN_CGROUP.search("0::/system.slice/cri-containerd-" + OTHER_ID + ".scope\n"))
+
+    def test_the_order_of_the_sources(self):
+        # 1. The mount table, 2. the cgroup, 3. the host name.
+        self.assertEqual(identity._docker_id_from(MOUNT_INFO, "0::/\n", "my-container", True), CONTAINER_ID)
+        cgroup_v2 = "0::/system.slice/docker-" + OTHER_ID + ".scope\n"
+        self.assertEqual(identity._docker_id_from("", cgroup_v2, "my-container", True), OTHER_ID)
+        # The mount table comes first.
+        self.assertEqual(identity._docker_id_from(MOUNT_INFO, cgroup_v2, CONTAINER_ID[:12], True), CONTAINER_ID)
+        # The host name: only in docker, and only when it is the short id.
+        self.assertEqual(identity._docker_id_from("", "0::/\n", CONTAINER_ID[:12], True), CONTAINER_ID[:12])
+        self.assertEqual(identity._docker_id_from("", "0::/\n", CONTAINER_ID[:12], False), "")
+        self.assertEqual(identity._docker_id_from("", "0::/\n", "my-container", True), "")
+        self.assertEqual(identity._docker_id_from("", "", "", False), "")
+
+    def test_on_this_machine(self):
+        # The test can run on a host or in a docker container.
+        docker_id = identity._docker_id()
+        self.assertEqual(identity._object_id_state().docker_id, docker_id)
+        # The id has 64 digits, or 12 when it comes from the host name. It is empty on a host.
+        self.assertRegex(docker_id, r"^$|^[0-9a-f]{64}$|^[0-9a-f]{12}$")
+        # A docker container always gives its id.
+        if os.path.exists("/.dockerenv") and sys.platform == "linux":
+            self.assertRegex(docker_id, r"^[0-9a-f]{64}$|^[0-9a-f]{12}$")
+
+    def test_the_pid_field_follows_the_rules(self):
+        # In docker: the first 2 bytes of the id of the container.
+        self.assertEqual(identity._object_id_pid(CONTAINER_ID), int(CONTAINER_ID[:4], 16))
+        # The full id and its short form give the same 2 bytes.
+        self.assertEqual(identity._object_id_pid(CONTAINER_ID[:12]), int(CONTAINER_ID[:4], 16))
+        # Outside docker: the process id, also when it is 1.
+        self.assertEqual(identity._object_id_pid(""), os.getpid() & 0xFFFF)
+
+
 @unittest.skipUnless(hasattr(os, "fork"), "fork is not available on this platform")
 class TestFork(unittest.TestCase):
     def test_child_tags_its_ids_with_its_own_pid(self):
         # The process id is read on every call, so a forked child tags its ids with its own pid.
         # The counter of the child starts where the counter of the parent is, so without the pid
         # the two processes would generate the same ids.
+        if identity._object_id_state().docker_id:
+            self.skipTest("in docker the field holds the id of the container, not the pid")
         count = 20
         read_end, write_end = os.pipe()
         child_pid = os.fork()

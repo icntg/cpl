@@ -22,8 +22,9 @@ ObjectId
     - MACHINE: the first 3 bytes of the SHA256 of the host name (socket.gethostname). The MAC
       addresses of the network adapters are not read: it is not available on every system.
       Without a host name the bytes are random.
-    - PID: big endian. The value 1 (the init process of a container) is replaced by a random
-      value.
+    - PID: big endian. In docker these are the first 2 bytes of the id of the container. The
+      process is pid 1 in many containers, so the pid does not tell the containers of one host
+      apart. Outside docker they are the process id, also when it is 1.
     - COUNTER: a process-wide counter that starts from system randomness, big endian.
 
 A codec function raises Base32xError, which is a ValueError as well, when its input is at fault.
@@ -33,8 +34,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import socket
 import struct
+import sys
 import threading
 import time
 
@@ -206,16 +209,70 @@ def _hash3(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()[:3]
 
 
-def _object_id_pid() -> int:
-    """Returns the 2 bytes of the process id, or a random value for process 1.
+def _host_name() -> str:
+    """Returns the host name of this machine, or "" when there is none."""
+    try:
+        return socket.gethostname()
+    except (OSError, UnicodeError):
+        return ""
 
-    Process 1 is the init process of a container. A random value keeps the ids of the containers
-    of one host apart.
+
+# docker creates this file in every container that it starts.
+_DOCKER_ENV_FILE = "/.dockerenv"
+_MOUNT_INFO = "/proc/self/mountinfo"
+_CGROUP = "/proc/self/cgroup"
+# The mount table of a container is large: the mount of the root lists every directory of its layers.
+_MAX_TEXT_BYTES = 256 * 1024
+
+# The bind mounts of docker end with "<id>/hostname", "<id>/hosts" or "<id>/resolv.conf".
+_DOCKER_ID_IN_MOUNTS = re.compile(r"([0-9a-f]{64})/(?:hostname|hosts|resolv\.conf)")
+# The cgroup of the container is "/docker/<id>" (cgroup v1), or "docker-<id>.scope" (cgroup v2
+# with the driver of systemd).
+_DOCKER_ID_IN_CGROUP = re.compile(r"docker[-/]([0-9a-f]{64})")
+# Docker names a container after the first 12 digits of its id.
+_SHORT_ID = re.compile(r"[0-9a-f]{12}")
+
+
+def _read_text(path: str, limit: int = _MAX_TEXT_BYTES) -> str:
+    """Returns up to limit bytes of a text file, or "" when the file cannot be read."""
+    try:
+        with open(path, "r", encoding="ascii", errors="replace") as source:
+            return source.read(limit)
+    except OSError:
+        return ""
+
+
+def _docker_id_from(mount_info: str, cgroup: str, host: str, docker_env: bool) -> str:
+    """Returns the id of the docker container that this process runs in, or "".
+
+    Docker gives a container an id of 64 hex digits. The arguments are what the system says, and
+    the id comes from the first of them that has it:
+      1. mount_info (/proc/self/mountinfo): the bind mounts of docker end with "<id>/hostname",
+         "<id>/hosts" or "<id>/resolv.conf". This works in every docker container.
+      2. cgroup (/proc/self/cgroup): "/docker/<id>" (cgroup v1), or "docker-<id>.scope" (cgroup
+         v2 with the driver of systemd). A container on cgroup v2 reads "0::/" here.
+      3. host, when docker_env says that /.dockerenv exists and the host name is 12 hex digits.
+         Docker names a container after the first 12 digits of its id, when the container gets
+         no host name of its own.
     """
-    pid = os.getpid()
-    if pid > 1:
-        return pid & 0xFFFF
-    return struct.unpack(">H", os.urandom(2))[0]
+    match = _DOCKER_ID_IN_MOUNTS.search(mount_info)
+    if match:
+        return match.group(1)
+    match = _DOCKER_ID_IN_CGROUP.search(cgroup)
+    if match:
+        return match.group(1)
+    if docker_env and _SHORT_ID.fullmatch(host):
+        return host
+    return ""
+
+
+def _docker_id() -> str:
+    """Returns the id of the docker container that this process runs in, or "" (see
+    _docker_id_from)."""
+    if sys.platform != "linux":
+        return ""
+    return _docker_id_from(_read_text(_MOUNT_INFO), _read_text(_CGROUP), _host_name(),
+                           os.path.exists(_DOCKER_ENV_FILE))
 
 
 def _machine_fingerprint() -> bytes:
@@ -225,24 +282,23 @@ def _machine_fingerprint() -> bytes:
     adapters are not read: it is not available on every system. When there is no host name, the
     bytes are random.
     """
-    try:
-        host = os.fsencode(socket.gethostname())
-    except (OSError, UnicodeError):
-        host = b""
+    host = os.fsencode(_host_name())
     if host:
         return _hash3(host)
     return os.urandom(3)
 
 
 class _ObjectIDState:
-    """The process-wide state of the ObjectId generator: the counter and the host fingerprint."""
+    """The process-wide state of the ObjectId generator: the counter, the host fingerprint and
+    the id of the docker container."""
 
-    __slots__ = ("lock", "counter", "machine")
+    __slots__ = ("lock", "counter", "machine", "docker_id")
 
     def __init__(self):
         # The counter starts from system randomness, big endian. The first id gets (seed + 1) & 0xffffff.
         self.counter = struct.unpack(">I", os.urandom(4))[0]
         self.machine = _machine_fingerprint()
+        self.docker_id = _docker_id()
         self.lock = threading.Lock()
 
 
@@ -260,17 +316,27 @@ def _object_id_state() -> _ObjectIDState:
     return _state
 
 
+def _object_id_pid(docker_id: str) -> int:
+    """Returns the 2 bytes of the ObjectId that tell processes and containers apart.
+
+    In docker they are the first 2 bytes of the id of the container. The process is pid 1 in
+    many containers, so the pid does not tell the containers of one host apart.
+    Outside docker they are the process id, also when it is 1. It is read on every call: a
+    child that a fork created must not go on using the process id of its parent.
+    """
+    if len(docker_id) >= 12:
+        return int(docker_id[:4], 16)
+    return os.getpid() & 0xFFFF
+
+
 def new_object_id() -> bytes:
     """Generates a 12-byte ObjectId (see the module docstring for the layout). Thread safe."""
     state = _object_id_state()
     with state.lock:
         state.counter = (state.counter + 1) & 0xFFFFFF
         counter = state.counter
-    # The process id is read on every call: a child that a fork created must not go on using the
-    # process id of its parent.
-    pid = _object_id_pid()
     return (struct.pack(">I", int(time.time()) & 0xFFFFFFFF) + state.machine
-            + struct.pack(">H", pid) + counter.to_bytes(3, "big"))
+            + struct.pack(">H", _object_id_pid(state.docker_id)) + counter.to_bytes(3, "big"))
 
 
 def new_encoded_object_id() -> str:

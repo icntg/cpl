@@ -14,6 +14,7 @@ makes a skip fail the test.
 
 Each program prints lines of this form, and the test computes the same lines with Python:
 
+  docker <the id of the docker container that the program runs in, or ->
   machine <6 hex digits: the host fingerprint>
   pid <the process id of the program>
   gen <24 hex digits: one generated ObjectId>
@@ -117,6 +118,7 @@ def python_lines():
     """The lines of the Python implementation, as a dict: the key -> the list of its values."""
     raw = identity.new_object_id()
     lines = {
+        "docker": [identity._docker_id() or "-"],
         "machine": [raw[4:7].hex()],
         "pid": ["%d" % os.getpid()],
         "gen": [raw.hex()],
@@ -238,8 +240,17 @@ def check_object_id(lines, where):
         raise RuntimeError("%s: the timestamp of the ObjectId is %d, the time is %d" % (where, timestamp, now))
     if raw[4:7].hex() != lines["machine"][0]:
         raise RuntimeError("%s: the ObjectId carries %s, the machine line says %s" % (where, raw[4:7].hex(), lines["machine"][0]))
-    if pid > 1 and raw[7:9] != struct.pack(">H", pid & 0xFFFF):
-        raise RuntimeError("%s: the ObjectId carries pid %d, the process is %d" % (where, struct.unpack(">H", raw[7:9])[0], pid))
+    # The pid field: in docker the first 2 bytes of the id of the container, else the process id.
+    docker = lines.get("docker", ["-"])[0]
+    if docker != "-":
+        expect = bytes.fromhex(docker[:4])
+        source = "the id of the docker container " + docker
+    else:
+        expect = struct.pack(">H", pid & 0xFFFF)
+        source = "the process id %d" % pid
+    if raw[7:9] != expect:
+        raise RuntimeError("%s: the pid field of the ObjectId holds %s, expected %s (%s)" % (
+            where, raw[7:9].hex(), expect.hex(), source))
     if identity.base32x_encode_for_id(raw) != encoded:
         raise RuntimeError("%s: the id %s is encoded as %s, Python encodes it as %s" % (
             where, raw.hex(), encoded, identity.base32x_encode_for_id(raw)))
