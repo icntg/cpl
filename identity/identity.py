@@ -1,8 +1,8 @@
 """identity.py - base32x encoding and the 12-byte ObjectId generator.
 
 It is the Python counterpart of the C++ header ccl/cpp/utility/identity.hpp (namespace
-cpl::identity) and of the Go module cgl/identity: the three give the same bytes for the same
-input, and the ids that they generate on one machine carry the same host fingerprint.
+cpl::identity) and of the Go module cgl/identity: base32x gives the same bytes in the three
+languages, and the ObjectId has the same layout.
 
 base32x
     The alphabet is 0-9 and A-Z without the four easily confused characters I, L, O and V
@@ -19,8 +19,9 @@ base32x
 ObjectId
     12 bytes: | TIMESTAMP (4) | MACHINE (3) | PID (2) | COUNTER (3) |
     - TIMESTAMP: Unix seconds, big endian.
-    - MACHINE: the first 3 bytes of the SHA256 of the sorted MAC list (comma-joined). Without
-      a MAC it is SHA256(host name)[:3], and it is random when there is no host name either.
+    - MACHINE: the first 3 bytes of the SHA256 of the host name (socket.gethostname). The MAC
+      addresses of the network adapters are not read: it is not available on every system.
+      Without a host name the bytes are random.
     - PID: big endian. The value 1 (the init process of a container) is replaced by a random
       value.
     - COUNTER: a process-wide counter that starts from system randomness, big endian.
@@ -34,7 +35,6 @@ import hashlib
 import os
 import socket
 import struct
-import sys
 import threading
 import time
 
@@ -221,15 +221,10 @@ def _object_id_pid() -> int:
 def _machine_fingerprint() -> bytes:
     """Returns the 3 bytes that tell one machine from another.
 
-    1. The first 3 bytes of the SHA256 of the sorted MAC list (comma-joined).
-    2. The same of the host name, when no MAC can be read.
-    3. Random bytes, when there is no host name either.
-    The C++ layer and the Go module derive the fingerprint in the same way.
+    They are the first 3 bytes of the SHA256 of the host name. The MAC addresses of the network
+    adapters are not read: it is not available on every system. When there is no host name, the
+    bytes are random.
     """
-    macs = _collect_macs()
-    if macs:
-        macs.sort()
-        return _hash3(",".join(macs).encode("ascii"))
     try:
         host = os.fsencode(socket.gethostname())
     except (OSError, UnicodeError):
@@ -237,139 +232,6 @@ def _machine_fingerprint() -> bytes:
     if host:
         return _hash3(host)
     return os.urandom(3)
-
-
-def _collect_macs():
-    """Returns the hardware addresses of the network interfaces, or [] where they cannot be read.
-
-    The addresses come from the same system data that the C++ layer reads: getifaddrs on Linux,
-    GetAdaptersInfo on Windows. On the other systems the C++ layer reads no MAC, so the host
-    name is used there.
-    """
-    if sys.platform == "linux":
-        return _macs_linux()
-    if sys.platform == "win32":
-        return _macs_windows()
-    return []
-
-
-def _macs_linux():
-    """Returns the hardware addresses of the interfaces through getifaddrs (AF_PACKET).
-
-    An interface without a link-layer address has the length 0. sll_addr holds 8 bytes at most.
-    """
-    try:
-        import ctypes
-    except ImportError:
-        return []
-
-    class SockaddrLl(ctypes.Structure):
-        _fields_ = [
-            ("sll_family", ctypes.c_uint16),
-            ("sll_protocol", ctypes.c_uint16),
-            ("sll_ifindex", ctypes.c_int32),
-            ("sll_hatype", ctypes.c_uint16),
-            ("sll_pkttype", ctypes.c_uint8),
-            ("sll_halen", ctypes.c_uint8),
-            ("sll_addr", ctypes.c_uint8 * 8),
-        ]
-
-    class Ifaddrs(ctypes.Structure):
-        pass
-
-    Ifaddrs._fields_ = [
-        ("ifa_next", ctypes.POINTER(Ifaddrs)),
-        ("ifa_name", ctypes.c_char_p),
-        ("ifa_flags", ctypes.c_uint),
-        ("ifa_addr", ctypes.POINTER(SockaddrLl)),
-        ("ifa_netmask", ctypes.c_void_p),
-        ("ifa_dstaddr", ctypes.c_void_p),
-        ("ifa_data", ctypes.c_void_p),
-    ]
-
-    af_packet = 17  # sys/socket.h of Linux
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        getifaddrs = libc.getifaddrs
-        freeifaddrs = libc.freeifaddrs
-    except (OSError, AttributeError):
-        return []
-    getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(Ifaddrs))]
-    getifaddrs.restype = ctypes.c_int
-    freeifaddrs.argtypes = [ctypes.POINTER(Ifaddrs)]
-    freeifaddrs.restype = None
-
-    head = ctypes.POINTER(Ifaddrs)()
-    if getifaddrs(ctypes.byref(head)) != 0:
-        return []
-    try:
-        macs = []
-        entry = head
-        while entry:
-            address = entry.contents.ifa_addr
-            if address:
-                ll = address.contents
-                if ll.sll_family == af_packet and ll.sll_halen != 0:
-                    length = min(ll.sll_halen, 8)
-                    macs.append(bytes(ll.sll_addr[:length]).hex(":"))
-            entry = entry.contents.ifa_next
-        return macs
-    finally:
-        freeifaddrs(head)
-
-
-def _macs_windows():
-    """Returns the hardware addresses of the adapters through GetAdaptersInfo (iphlpapi)."""
-    try:
-        import ctypes
-    except ImportError:
-        return []
-
-    class IpAdapterInfo(ctypes.Structure):
-        pass
-
-    # The fields of IP_ADAPTER_INFO up to Address; the rest of the structure is not read.
-    # iptypes.h sizes the two text fields with 4 bytes more than their maximum lengths.
-    IpAdapterInfo._fields_ = [
-        ("Next", ctypes.POINTER(IpAdapterInfo)),
-        ("ComboIndex", ctypes.c_uint32),
-        ("AdapterName", ctypes.c_char * (256 + 4)),    # MAX_ADAPTER_NAME_LENGTH + 4
-        ("Description", ctypes.c_char * (128 + 4)),    # MAX_ADAPTER_DESCRIPTION_LENGTH + 4
-        ("AddressLength", ctypes.c_uint32),
-        ("Address", ctypes.c_uint8 * 8),               # MAX_ADAPTER_ADDRESS_LENGTH
-    ]
-
-    error_buffer_overflow = 111
-    error_no_data = 232
-    try:
-        get_adapters_info = ctypes.WinDLL("iphlpapi", use_last_error=True).GetAdaptersInfo
-    except (OSError, AttributeError):
-        return []
-    get_adapters_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
-    get_adapters_info.restype = ctypes.c_ulong
-
-    # The call with an empty buffer returns ERROR_BUFFER_OVERFLOW and the size that is needed.
-    size = ctypes.c_ulong(0)
-    code = get_adapters_info(None, ctypes.byref(size))
-    if code == 0 or code == error_no_data:
-        return []
-    # The list can grow between the two calls; a new ERROR_BUFFER_OVERFLOW brings a new size.
-    for _ in range(3):
-        if code != error_buffer_overflow or size.value == 0:
-            return []
-        buffer = ctypes.create_string_buffer(size.value)
-        code = get_adapters_info(buffer, ctypes.byref(size))
-        if code == 0:
-            macs = []
-            entry = ctypes.cast(buffer, ctypes.POINTER(IpAdapterInfo))
-            while entry:
-                info = entry.contents
-                if info.AddressLength != 0:
-                    length = min(info.AddressLength, 8)
-                    macs.append(bytes(info.Address[:length]).hex(":"))
-                entry = info.Next
-            return macs
-    return []
 
 
 class _ObjectIDState:

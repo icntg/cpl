@@ -8,7 +8,6 @@ Run from the directory that holds identity.py: python test_identity.py
 
 import hashlib
 import os
-import re
 import socket
 import struct
 import sys
@@ -269,35 +268,17 @@ class TestObjectId(unittest.TestCase):
 
 
 class TestMachineFingerprint(unittest.TestCase):
-    def test_mac_format(self):
-        # Lower case hex pairs separated by colons, the format of Go net.HardwareAddr.String().
-        for mac in identity._collect_macs():
-            self.assertRegex(mac, r"^([0-9a-f]{2}:)*[0-9a-f]{2}$")
-
-    def test_fingerprint_follows_the_macs_or_the_host_name(self):
-        macs = sorted(identity._collect_macs())
+    def test_fingerprint_is_the_hash_of_the_host_name(self):
+        # The fingerprint is the first 3 bytes of the SHA256 of the host name.
+        host = os.fsencode(socket.gethostname())
+        expect = hashlib.sha256(host).digest()[:3]
+        self.assertEqual(len(expect), 3)
         first = identity._machine_fingerprint()
-        self.assertEqual(len(first), 3)
-        self.assertEqual(first, identity._machine_fingerprint())
-        if macs:
-            expect = hashlib.sha256(",".join(macs).encode("ascii")).digest()[:3]
-        else:
-            expect = hashlib.sha256(os.fsencode(socket.gethostname())).digest()[:3]
         self.assertEqual(first, expect)
+        self.assertEqual(identity._machine_fingerprint(), expect)
         # The generator uses the same fingerprint.
-        self.assertEqual(identity._object_id_state().machine, first)
-        self.assertEqual(identity.new_object_id()[4:7], first)
-
-    @unittest.skipUnless(sys.platform == "linux" and os.path.isdir("/sys/class/net"), "needs sysfs")
-    def test_macs_agree_with_sysfs(self):
-        # /sys/class/net lists the same link addresses. Every 6-byte address that is not all
-        # zero must be in the list of the module.
-        macs = set(identity._collect_macs())
-        for name in os.listdir("/sys/class/net"):
-            with open(os.path.join("/sys/class/net", name, "address")) as source:
-                address = source.read().strip().lower()
-            if re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", address) and set(address) - set("0:"):
-                self.assertIn(address, macs, name)
+        self.assertEqual(identity._object_id_state().machine, expect)
+        self.assertEqual(identity.new_object_id()[4:7], expect)
 
 
 @unittest.skipUnless(hasattr(os, "fork"), "fork is not available on this platform")

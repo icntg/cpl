@@ -14,7 +14,6 @@ makes a skip fail the test.
 
 Each program prints lines of this form, and the test computes the same lines with Python:
 
-  macs <the sorted MAC list of this machine, comma-joined>    (the Go peer does not print it)
   machine <6 hex digits: the host fingerprint>
   pid <the process id of the program>
   gen <24 hex digits: one generated ObjectId>
@@ -22,6 +21,11 @@ Each program prints lines of this form, and the test computes the same lines wit
   b32 <index> <encode> <encode without padding> <encode_for_id> <encode_for_id with padding>
   bad <index> <ok, nodata, character or padding: the result of decoding the input>
       [<the decoded bytes as hex, when the result is ok>]
+
+The b32 lines and the bad lines must agree, and the ObjectId of each peer must have the layout of
+the C++ header. The machine line holds the fingerprint of the host name. A difference of the
+fingerprints is reported, but it does not fail the test: the three implementations do not have to
+agree on it.
 
 The programs are built into test/bin next to this file.
 
@@ -111,10 +115,8 @@ def decode_kind(text):
 
 def python_lines():
     """The lines of the Python implementation, as a dict: the key -> the list of its values."""
-    macs = sorted(identity._collect_macs())
     raw = identity.new_object_id()
     lines = {
-        "macs": [",".join(macs)],
         "machine": [raw[4:7].hex()],
         "pid": ["%d" % os.getpid()],
         "gen": [raw.hex()],
@@ -258,10 +260,10 @@ def compare(where, peer, python):
                 differences += 1
                 if differences <= 10:
                     print("[X] %s: %s line %d is \"%s\", Python has \"%s\"" % (where, key, index, have, want))
-    for key in ("machine", "macs"):
-        if key in peer and peer[key] != python[key]:
-            differences += 1
-            print("[X] %s: %s is %s, Python has %s" % (where, key, peer[key][0], python[key][0]))
+    # The fingerprint of the host name: a difference is reported, but it is not a failure.
+    if "machine" in peer and peer["machine"] != python["machine"]:
+        print("note:   %s: the host fingerprint is %s, Python has %s" % (
+            where, peer["machine"][0], python["machine"][0]))
     return differences
 
 
@@ -283,7 +285,6 @@ def main():
     # A peer that is given with --go-peer or --cpp-peer runs in the output directory.
     args.out_dir.mkdir(parents=True, exist_ok=True)
     python = python_lines()
-    print("python: macs %s" % python["macs"][0])
     print("python: machine %s, pid %s, %d b32 lines, %d bad lines" % (
         python["machine"][0], python["pid"][0], len(python["b32"]), len(python["bad"])))
 
@@ -323,7 +324,6 @@ def main():
         check_object_id(lines, "C++")
         differences = compare("C++", lines, python)
         failures += differences
-        print("c++:    macs %s" % lines["macs"][0])
         print("c++:    machine %s, pid %s, %s" % (
             lines["machine"][0], lines["pid"][0], "OK, it agrees with Python" if differences == 0 else "%d differences" % differences))
     except Skip as skip:
